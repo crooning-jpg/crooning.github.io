@@ -351,5 +351,207 @@
   });
 })();
 </script>
+<style>
+  .music-btn {
+    position: fixed; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom, 0px)); z-index: 20;
+    font-family: var(--display); font-size: 17px; cursor: pointer;
+    border: 2px solid var(--accent); background: var(--bg); color: var(--ink);
+    padding: 10px 18px; border-radius: 999px; box-shadow: 0 4px 16px rgba(60,35,10,.15);
+    transition: background .2s, color .2s;
+  }
+  .music-btn[aria-pressed="true"] { background: var(--accent); color: #FFFFFF; }
+</style>
+<button type="button" class="music-btn" id="musicBtn" data-song="home" aria-pressed="false">♪ 음악 켜기</button>
+<script>
+(() => {
+  "use strict";
+  // 콩이 배경음악: 파일 없이 브라우저에서 직접 연주하는 오리지널 곡
+  const btn = document.getElementById("musicBtn");
+  if (!btn) return;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) { btn.hidden = true; return; }
+
+  const hour = new Date().getHours();
+  const night = hour >= 19 || hour < 5;
+
+  const HOME = {
+    // 오르골 자장가 (F장조, 느리게)
+    bpm: 72, vol: 0.6, reverb: 0.55, lead: "box", arp: true, pad: true, drums: false, strum: false,
+    chords: [[53,57,60],[52,55,60],[50,53,57],[46,50,53],[53,57,60],[48,52,55],[46,50,53],[48,52,55]],
+    bass:   [41, 40, 38, 46, 41, 48, 46, 48],
+    melody: [
+      [[69,2],[72,2],[77,3],[76,1]], [[76,2],[74,2],[72,4]],
+      [[74,2],[77,2],[81,3],[79,1]], [[77,2],[74,2],[70,4]],
+      [[69,2],[72,2],[77,2],[81,2]], [[79,3],[76,1],[72,4]],
+      [[74,2],[77,2],[74,2],[70,2]], [[76,2],[74,2],[72,2],[0,2]]
+    ]
+  };
+  const WALK_DAY = {
+    // 통통 튀는 휘파람 산책곡 (G장조)
+    bpm: 104, vol: 0.6, reverb: 0.3, lead: "whistle", arp: false, pad: false, drums: true, strum: true,
+    chords: [[59,62,67],[59,64,67],[60,64,67],[57,62,66],[59,62,67],[59,64,67],[60,64,67],[57,62,66]],
+    bass:   [43, 40, 48, 50, 43, 40, 48, 50],
+    melody: [
+      [[74,2],[71,1],[74,1],[79,2],[78,1],[76,1]], [[74,2],[71,2],[67,2],[0,2]],
+      [[76,2],[72,1],[76,1],[79,2],[76,2]],        [[78,3],[76,1],[74,4]],
+      [[74,2],[71,1],[74,1],[79,2],[81,1],[83,1]], [[81,2],[79,2],[76,2],[0,2]],
+      [[76,1],[79,1],[76,1],[72,1],[74,2],[76,2]], [[74,2],[72,1],[71,1],[69,4]]
+    ]
+  };
+  // 밤 산책: 같은 멜로디를 느리고 조용한 오르골로
+  const WALK_NIGHT = Object.assign({}, WALK_DAY, { bpm: 80, reverb: 0.55, lead: "box", arp: true, pad: true, drums: false, strum: false });
+
+  const S = btn.dataset.song === "walk" ? (night ? WALK_NIGHT : WALK_DAY) : HOME;
+  const SD = 60 / S.bpm / 2; // 8분음표 길이(초)
+  const BARS = S.chords.length;
+
+  // 멜로디를 [마디][8분음표 위치] 표로
+  const mel = S.melody.map(bar => {
+    const row = new Array(8).fill(null); let p = 0;
+    for (const [n, len] of bar) { if (p < 8) row[p] = [n, len]; p += len; }
+    return row;
+  });
+
+  let ac = null, master = null, rev = null, noise = null;
+  let playing = false, timer = 0, nextT = 0, step = 0;
+  const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
+
+  function init() {
+    ac = new AC();
+    master = ac.createGain(); master.gain.value = 0;
+    const comp = ac.createDynamicsCompressor();
+    master.connect(comp); comp.connect(ac.destination);
+    rev = ac.createConvolver();
+    const len = Math.floor(ac.sampleRate * 2.4), ir = ac.createBuffer(2, len, ac.sampleRate);
+    for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3); }
+    rev.buffer = ir;
+    const rg = ac.createGain(); rg.gain.value = S.reverb; rev.connect(rg); rg.connect(master);
+    noise = ac.createBuffer(1, Math.floor(ac.sampleRate * 0.08), ac.sampleRate);
+    const nd = noise.getChannelData(0); for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+  }
+  function out(node, wet) {
+    node.connect(master);
+    if (wet) { const s = ac.createGain(); s.gain.value = wet; node.connect(s); s.connect(rev); }
+  }
+  function tone(t, midi, o) {
+    const type = o.type || "sine", vol = o.vol || 0.1, at = o.attack || 0.005, dec = o.decay || 0.5;
+    const osc = ac.createOscillator(); osc.type = type; osc.frequency.value = mtof(midi);
+    const g = ac.createGain();
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + at);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + at + dec);
+    let last = osc;
+    if (o.cutoff) { const f = ac.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = o.cutoff; osc.connect(f); last = f; }
+    last.connect(g); out(g, o.wet || 0);
+    if (o.vib) {
+      const l = ac.createOscillator(), lg = ac.createGain();
+      l.frequency.value = 5.5; lg.gain.value = o.vib; l.connect(lg); lg.connect(osc.frequency);
+      l.start(t); l.stop(t + at + dec + 0.05);
+    }
+    osc.start(t); osc.stop(t + at + dec + 0.05);
+  }
+  function kick(t) {
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.frequency.setValueAtTime(110, t); o.frequency.exponentialRampToValueAtTime(48, t + 0.12);
+    g.gain.setValueAtTime(0.2, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.18);
+    o.connect(g); out(g, 0); o.start(t); o.stop(t + 0.2);
+  }
+  function shaker(t, v) {
+    const s = ac.createBufferSource(); s.buffer = noise;
+    const f = ac.createBiquadFilter(); f.type = "highpass"; f.frequency.value = 7000;
+    const g = ac.createGain(); g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
+    s.connect(f); f.connect(g); out(g, 0.1); s.start(t); s.stop(t + 0.08);
+  }
+  function lead(t, n, dur, again) {
+    if (S.lead === "box") {
+      tone(t, n, { vol: 0.14, attack: 0.004, decay: 1.4, wet: 0.5 });
+      tone(t, n + 12, { vol: 0.035, attack: 0.004, decay: 0.5, wet: 0.5 });
+      if (again) tone(t, n + 12, { vol: 0.05, attack: 0.004, decay: 1.0, wet: 0.6 });
+    } else {
+      tone(t, n, { vol: 0.09, attack: 0.04, decay: Math.max(0.15, dur * 0.95), wet: 0.35, vib: 5 });
+      if (again) tone(t, n - 12, { type: "triangle", vol: 0.04, attack: 0.004, decay: Math.max(0.2, dur), wet: 0.3, cutoff: 2000 });
+    }
+  }
+  function scheduleStep(s, t) {
+    const bar = Math.floor(s / 8) % BARS, pos = s % 8, round = Math.floor(s / (8 * BARS));
+    const ch = S.chords[bar];
+    if (pos === 0) {
+      tone(t, S.bass[bar], { vol: 0.2, attack: 0.01, decay: S.drums ? SD * 3 : SD * 7, wet: 0.05 });
+      if (S.pad) ch.forEach(n => tone(t, n, { type: "triangle", vol: 0.022, attack: 0.8, decay: SD * 8, wet: 0.6, cutoff: 1200 }));
+    }
+    if (S.drums && pos === 4) tone(t, S.bass[bar] + 7, { vol: 0.15, attack: 0.01, decay: SD * 3, wet: 0.05 });
+    if (S.arp) {
+      const pat = [0, 1, 2, 1, 2, 1, 0, 1];
+      tone(t, ch[pat[pos]] + 12, { type: "triangle", vol: 0.03, attack: 0.005, decay: 0.6, wet: 0.4, cutoff: 2400 });
+    }
+    if (S.strum && (pos === 0 || pos === 3 || pos === 4 || pos === 6)) {
+      const v = pos === 0 || pos === 4 ? 0.05 : 0.035;
+      ch.forEach((n, i) => tone(t + i * 0.012, n, { type: "triangle", vol: v, attack: 0.002, decay: 0.28, wet: 0.2, cutoff: 2200 }));
+    }
+    if (S.drums) {
+      if (pos === 0 || pos === 4) kick(t);
+      shaker(t, pos % 2 ? 0.03 : 0.015);
+    }
+    const m = mel[bar][pos];
+    if (m && m[0]) lead(t, m[0], m[1] * SD, round % 2 === 1);
+  }
+  function tick() {
+    while (nextT < ac.currentTime + 0.25) { scheduleStep(step, nextT); nextT += SD; step++; }
+  }
+
+  function render() {
+    btn.setAttribute("aria-pressed", playing ? "true" : "false");
+    btn.textContent = playing ? "♪ 음악 끄기" : "♪ 음악 켜기";
+  }
+  function save(v) { try { localStorage.setItem("kongi-music", v); } catch (e) {} }
+  function pref() { try { return localStorage.getItem("kongi-music"); } catch (e) { return null; } }
+
+  function start() {
+    if (playing) return;
+    if (!ac) init();
+    ac.resume();
+    playing = true;
+    const now = ac.currentTime;
+    master.gain.cancelScheduledValues(now); master.gain.setValueAtTime(master.gain.value, now);
+    master.gain.setTargetAtTime(S.vol, now, 0.6);
+    nextT = now + 0.1;
+    clearInterval(timer); timer = setInterval(tick, 40); tick();
+    render();
+  }
+  function stop() {
+    if (!playing) return;
+    playing = false;
+    const now = ac.currentTime;
+    master.gain.cancelScheduledValues(now); master.gain.setValueAtTime(master.gain.value, now);
+    master.gain.setTargetAtTime(0, now, 0.2);
+    clearInterval(timer);
+    setTimeout(() => { if (!playing && ac) ac.suspend(); }, 900);
+    render();
+  }
+
+  btn.addEventListener("click", () => { if (playing) { stop(); save("off"); } else { start(); save("on"); } });
+
+  // 산책 나가기를 누르면 함께 시작 (예전에 끈 사람은 제외)
+  const go = document.getElementById("goBtn");
+  if (go) go.addEventListener("click", () => { if (pref() !== "off") start(); });
+
+  // 예전에 켜 둔 사람은 첫 클릭 때 다시 켜짐
+  if (pref() === "on") {
+    const first = (e) => {
+      window.removeEventListener("pointerdown", first, true); window.removeEventListener("keydown", first, true);
+      if (e.target !== btn) start();
+    };
+    window.addEventListener("pointerdown", first, true); window.addEventListener("keydown", first, true);
+  }
+
+  // 다른 탭으로 가면 잠시 멈췄다가 돌아오면 이어서
+  let resumeOnShow = false;
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) { resumeOnShow = playing; stop(); }
+    else if (resumeOnShow) { resumeOnShow = false; start(); }
+  });
+
+  render();
+})();
+</script>
 </body>
 </html>
